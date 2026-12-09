@@ -75,6 +75,7 @@ handler = AgenticRouterHook(
 - 从旧版本升级时，首次启动新版本前应停止所有旧 worker，避免它们在一次性迁移期间继续写 JSON/JSONL。
 - 删除目录即重置学习状态
 - `usd_to_cny_rate` / `AGENTIC_ROUTER_USD_TO_CNY_RATE`：显式配置 USD→CNY 汇率后才使用 LiteLLM 的 `response_cost`；未配置时不按 1:1 换算，而回退到 usage 的通用估算（单位为 CNY）。无可用 usage 时成本按 0 记录。
+- 旧构造参数 `cost_multiplier` 仍作为 `usd_to_cny_rate` 的兼容别名，但会触发 `DeprecationWarning`；同次设置这两个参数会报错。
 
 ## 纯核心（不经 LiteLLM）
 

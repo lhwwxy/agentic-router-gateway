@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentic-router"
-version = "0.1.0"
+version = "0.1.1"
 description = "Learning agentic router: rule + UCB + LinUCB + k-NN experts under an EXP3 meta-selector with a quality-reward flywheel. Includes a LiteLLM gateway hook."
 readme = "README.md"
 license = { text = "MIT" }

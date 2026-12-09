@@ -28,6 +28,7 @@ import math
 import os
 import threading
 import time
+import warnings
 from collections.abc import Mapping
 
 from .router import Router
@@ -161,7 +162,18 @@ class AgenticRouterHook(CustomLogger):
 
     def __init__(self, router=None, mode="shadow", tier_models=None,
                  cross_provider=True, home=None, usd_to_cny_rate=None,
-                 dt_penalty=True, guarded_models=None, **router_kwargs):
+                 dt_penalty=True, guarded_models=None, cost_multiplier=None,
+                 **router_kwargs):
+        if cost_multiplier is not None:
+            if usd_to_cny_rate is not None:
+                raise ValueError(
+                    "cost_multiplier and usd_to_cny_rate cannot both be set")
+            warnings.warn(
+                "cost_multiplier is deprecated; use usd_to_cny_rate instead",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            usd_to_cny_rate = cost_multiplier
         if router is not None:
             self.router = router
         else:

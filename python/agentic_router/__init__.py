@@ -17,7 +17,7 @@ from .strategies import (
     resolve_tier as resolveTier, reward_of, tier_of, tier_target, turn_cost_yuan,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "classify", "features_of", "meta_pick", "DEFAULT_WEIGHTS",
     "Router", "fresh_state", "empty_tiers", "Store", "default_home",

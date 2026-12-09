@@ -490,5 +490,14 @@ class TestLiteLLMHook(unittest.TestCase):
         breakdown = hook.router.store.load_jsonl("rewards.jsonl")[0]["breakdown"]
         self.assertAlmostEqual(breakdown["costYuan"], 0.0072)
 
+    def test_deprecated_cost_multiplier_alias(self):
+        with self.assertWarnsRegex(DeprecationWarning, "use usd_to_cny_rate"):
+            hook = self._hook(cost_multiplier=7.2)
+        self.assertEqual(hook.usd_to_cny_rate, 7.2)
+
+    def test_cost_rate_arguments_cannot_both_be_set(self):
+        with self.assertRaisesRegex(ValueError, "cannot both be set"):
+            self._hook(cost_multiplier=7.2, usd_to_cny_rate=7.2)
+
 if __name__ == "__main__":
     unittest.main()
