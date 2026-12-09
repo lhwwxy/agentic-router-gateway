@@ -159,6 +159,30 @@ test('Router: markNoTrain 后 settle 不训练（改写未生效）', () => {
   }
 })
 
+test('Router: active 模式无候选模型时不训练', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agentic-router-nocandidate-'))
+  try {
+    const router = new Router({
+      home,
+      mode: 'active',
+      modelTiers: {
+        providers: [],
+        tiers: { fast: [], mid: [], strong: [] },
+      },
+    })
+    const d = router.decide('帮我总结这篇文章的要点', 'p1')
+    assert.equal(d.model, null)
+    assert.equal(d.train, false)
+
+    const r = router.settle(d.id, { success: true, dtMs: 5000 })
+    assert.equal(r.trained, false)
+    assert.equal(router.state.ucb.total, 0)
+    assert.equal(router.state.lin.total, 0)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('Router: 决策时模式快照，中途切 active 不把 shadow 决策喂飞轮', () => {
   const home = mkdtempSync(join(tmpdir(), 'agentic-router-mmode-'))
   try {
@@ -194,11 +218,13 @@ test('Router: decide → settle 全链路', () => {
     assert.equal(d.id, 1)
     assert.equal(d.type, 'summarize')
     assert.equal(d.settled, false)
+    assert.equal(d.train, true)
     assert.ok(['fast', 'mid', 'strong'].includes(d.tier))
     assert.ok(['lite', 'base', 'pro'].includes(d.model))
 
     const r = router.settle(1, { success: true, dtMs: 5000 })
     assert.equal(r.reward, 1)
+    assert.equal(r.trained, true)
     assert.equal(router.state.ucb.total, 1)
     assert.equal(router.settle(1, { success: true }), null) // 已结算不可重复
 

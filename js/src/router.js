@@ -113,7 +113,7 @@ export class Router {
       settled: false,
       // 决策时模式快照 + 改写意图：shadow 决策永不训练
       // （请求由原模型服务，结果不能归因于路由档位）
-      train: state.mode === 'active' && resolved.target !== '',
+      train: state.mode === 'active' && typeof resolved.target === 'string' && resolved.target.length > 0,
     }
     state.decisions.push(decision)
     if (state.decisions.length > DECISION_WINDOW) state.decisions.shift()

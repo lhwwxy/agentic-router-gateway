@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/"
+    "test": "node --test test/gateway.test.mjs"
   },
   "keywords": [
     "new-api",
