@@ -98,7 +98,7 @@ k-NN 冷启动给出空档时回退 rule 的推荐。
 tag = 响应干净收尾 ? 'clean-close' : 'failed'   // failed → reward 0
 reward = 1 − min(0.6, 0.2×toolErrors)
          − min(0.4, 0.2×retries)
-         − min(0.5, 20×cost)          // cost 单位与宿主一致（网关默认元；LiteLLM 默认取 response_cost）
+         − min(0.5, 20×cost)          // 单位为元；LiteLLM response_cost 仅在显式 USD→CNY 换算后使用，否则按 usage 估算元
          − (dt > 90s ? 0.3 : dt > 30s ? 0.1 : 0)
 clamp 0..1，两位小数
 ```
@@ -132,7 +132,8 @@ clamp 0..1，两位小数
 
 宿主持久化约定：
 
-- **JS / Python**：`${AGENTIC_ROUTER_HOME:-~/.agentic-router}/` 下 `state.json`（原子写）、`decisions.jsonl`、`rewards.jsonl`
+- **JS**：`${AGENTIC_ROUTER_HOME:-~/.agentic-router}/` 下 `state.json`（原子写）、`decisions.jsonl`、`rewards.jsonl`
+- **Python**：同目录下 `router.sqlite3`，以 SQLite 事务原子更新状态及审计日志；首次启动时一次性导入旧 `state.json`、JSONL 和 `.1` 日志，导入后数据库为权威数据源
 - **Go (Higress Wasm)**：`State` 经 proxywasm shared data（key `agentic_router_state`）跨 worker 共享；decisions 留在 worker 内存（重启丢失未结算 pending，可接受）
 
 ## 9. 宿主适配层契约
@@ -148,9 +149,9 @@ clamp 0..1，两位小数
 
 宿主必须遵守的两条安全/正确性规则（来自上游 review，已在三个集成中落地）：
 
-1. **shadow 不训练**：shadow 模式下请求由原模型服务，其结果不能归因于路由
-   档位——`settle` 只记录观测（决策本身照常落盘），不得喂奖励飞轮。
-   飞轮只在 active 模式（改写真实发生）时进食。
+1. **仅真实应用改写后训练**：决策必须保存 `train` 快照。shadow、无目标模型、
+   或 active 改写未应用（包括权限检查拒绝）时，`settle` 只记录结果观测，不得喂奖励飞轮；
+   active 改写真实应用后才训练。宿主拒绝改写时应调用 `mark_no_train(id)`，之后仍需结算观测。
 2. **active 改写前重检权限**：改写模型发生在宿主的鉴权（key/team 模型白名单）
    之后时，必须对目标模型重做校验（如 LiteLLM 的
    `user_api_key_dict.models/allowed_team_models`、new-api 的

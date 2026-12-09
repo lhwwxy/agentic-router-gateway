@@ -24,9 +24,11 @@ SDK 用法::
 Proxy（config.yaml）用法见 python/README.md。
 """
 
+import math
 import os
 import threading
 import time
+from collections.abc import Mapping
 
 from .router import Router
 
@@ -122,20 +124,28 @@ def _find_call_id(*sources):
     return None
 
 
-def _extract_usage_cost(kwargs, response_obj):
-    """优先 LiteLLM 的 response_cost（USD 计），否则从 usage 估算。返回 (cost, source)。"""
+def _extract_usage_cost(kwargs, response_obj, usd_to_cny_rate=None):
+    """Return cost in CNY, converting response_cost only with an explicit FX rate."""
+    if kwargs is None:
+        kwargs = {}
+
+    def field(value, name, default=None):
+        return value.get(name, default) if isinstance(value, Mapping) else getattr(value, name, default)
+
     cost = kwargs.get("response_cost")
-    if isinstance(cost, (int, float)):
-        return float(cost), "litellm-response-cost"
+    if isinstance(cost, (int, float)) and usd_to_cny_rate is not None:
+        return float(cost) * usd_to_cny_rate, "litellm-response-cost-usd-to-cny"
     usage = None
     try:
-        usage = getattr(response_obj, "usage", None) or (kwargs.get("usage") or None)
+        usage = field(response_obj, "usage") or kwargs.get("usage") or None
     except Exception:
         usage = None
     if usage is None:
-        return 0.0, "no-usage"
-    prompt = getattr(usage, "prompt_tokens", 0) or 0
-    completion = getattr(usage, "completion_tokens", 0) or 0
+        source = ("response-cost-ignored-no-usd-to-cny-rate"
+                  if isinstance(cost, (int, float)) else "no-usage")
+        return 0.0, source
+    prompt = field(usage, "prompt_tokens", 0) or 0
+    completion = field(usage, "completion_tokens", 0) or 0
     # 通用档位兜底价（元/百万 token）粗估：fast 1/4, mid 2/8, strong 3/16
     return (2 * prompt + 8 * completion) / 1e6, "usage-generic-mid"
 
@@ -143,15 +153,14 @@ def _extract_usage_cost(kwargs, response_obj):
 class AgenticRouterHook(CustomLogger):
     """学习型路由 hook。所有路由决策与奖励落盘在 AGENTIC_ROUTER_HOME（默认 ~/.agentic-router）。
 
-    shadow 模式只记录决策与结果观测，不喂奖励飞轮（请求由原模型服务，
-    其结果不能归因于路由档位）；active 模式改写模型时会先校验 key/team
-    的模型白名单，不通过则保留原模型。"""
+    不论改写是否应用，响应均会结算为观测；shadow 或未应用改写的结果不喂奖励飞轮。
+    active 模式改写模型时会先校验 key/team 的模型白名单，不通过则保留原模型。"""
 
     MAX_PENDING = 500    # 结算匹配不上的请求也不能无限堆积
     PENDING_TTL = 900.0  # 秒；插入时顺带淘汰过期条目
 
     def __init__(self, router=None, mode="shadow", tier_models=None,
-                 cross_provider=True, home=None, cost_multiplier=1.0,
+                 cross_provider=True, home=None, usd_to_cny_rate=None,
                  dt_penalty=True, guarded_models=None, **router_kwargs):
         if router is not None:
             self.router = router
@@ -159,7 +168,21 @@ class AgenticRouterHook(CustomLogger):
             model_tiers = _normalize_tiers(tier_models)
             self.router = Router(home=home, mode=mode, model_tiers=model_tiers,
                                  cross_provider=cross_provider, **router_kwargs)
-        self.cost_multiplier = cost_multiplier
+        if usd_to_cny_rate is None:
+            configured_rate = os.environ.get("AGENTIC_ROUTER_USD_TO_CNY_RATE")
+            if configured_rate is not None:
+                try:
+                    usd_to_cny_rate = float(configured_rate)
+                except ValueError as exc:
+                    raise ValueError("AGENTIC_ROUTER_USD_TO_CNY_RATE must be a positive number") from exc
+        if usd_to_cny_rate is not None:
+            try:
+                usd_to_cny_rate = float(usd_to_cny_rate)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("usd_to_cny_rate must be a positive number") from exc
+            if not math.isfinite(usd_to_cny_rate) or usd_to_cny_rate <= 0:
+                raise ValueError("usd_to_cny_rate must be a positive number")
+        self.usd_to_cny_rate = usd_to_cny_rate
         # 模型级 guardrail（PII/拦截）在 proxy 选定模型后才挂接：把请求改写到
         # 受保护模型会跳过它的输入检查。把这些模型列出来（构造参数或
         # AGENTIC_ROUTER_GUARDED_MODELS 环境变量，逗号分隔），active 模式拒绝
@@ -209,8 +232,9 @@ class AgenticRouterHook(CustomLogger):
         request_id = _find_call_id(data, kwargs) or id(data)
         with self._lock:
             decision = self.router.decide(text, provider="default")
-        train = self.router.mode == "active"
-        if self.router.mode == "active" and decision.get("model"):
+        train = bool(decision.get("train"))
+        if (decision.get("mode") == "active" and train
+                and isinstance(decision.get("model"), str) and decision["model"]):
             allowed = _key_allowed_models(user_api_key_dict)
             blocked = None
             if allowed and decision["model"] not in allowed:
@@ -231,6 +255,8 @@ class AgenticRouterHook(CustomLogger):
                 # key/team 受限，或目标模型受 guardrail 保护：保留原模型并记录。
                 # 请求由原模型服务，其结果不能归因被拒档位——标记不训练。
                 train = False
+                with self._lock:
+                    self.router.mark_no_train(decision["id"])
                 data.setdefault("metadata", {})["agentic_router"] = {
                     "decision_id": decision["id"],
                     "tier": decision["tier"],
@@ -238,32 +264,29 @@ class AgenticRouterHook(CustomLogger):
                     "blocked": blocked,
                     "reason": decision["reason"],
                 }
-        self._track(request_id, decision["id"], self.router.mode, train)
+        self._track(request_id, decision["id"], decision["mode"], train)
         return data
 
-    # ---- 成功：延迟/成本 → 奖励（active）----
+    # ---- 成功：记录观测并按决策快照决定是否训练 ----
     async def async_post_call_success_hook(self, user_api_key_dict=None, kwargs=None,
                                            response_obj=None, start_time=None,
                                            end_time=None, **kw):
         pending = self._take(kwargs, kw)
         if pending is None:
             return
-        # train（含决策时模式快照）为假：shadow 或被拒改写——
-        # 结果属于原模型，不训练飞轮
-        if not pending["train"]:
-            return
         decision_id = pending["id"]
         dt_ms = None
         if start_time is not None and end_time is not None:
             dt_ms = (end_time - start_time).total_seconds() * 1000
-        cost, source = _extract_usage_cost(kwargs, response_obj)
+        cost, _source = _extract_usage_cost(
+            kwargs, response_obj, self.usd_to_cny_rate)
         with self._lock:
             self.router.settle(
                 decision_id, success=True, dt_ms=dt_ms,
-                cost_yuan=(cost or 0.0) * self.cost_multiplier,
+                cost_yuan=cost or 0.0,
             )
 
-    # ---- 失败：reward=0（active）----
+    # ---- 失败：记录失败观测并按决策快照决定是否训练 ----
     async def async_post_call_failure_hook(self, user_api_key_dict=None,
                                            request_obj=None, original_exception=None,
                                            user_model=None, start_time=None,
@@ -271,8 +294,6 @@ class AgenticRouterHook(CustomLogger):
         pending = self._take(request_obj, kwargs)
         if pending is None:
             return
-        if not pending["train"]:
-            return  # shadow 或被拒改写：结果属于原模型，不训练
         decision_id = pending["id"]
         with self._lock:
             self.router.settle(decision_id, success=False)

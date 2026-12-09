@@ -60,7 +60,7 @@ class Router:
         self._rng = rng
         self.state = self.store.load_state() or fresh_state()
         if mode in ("active", "shadow"):
-            self.state["mode"] = mode
+            self.set_mode(mode)
 
     @property
     def mode(self):
@@ -69,120 +69,143 @@ class Router:
     def set_mode(self, mode):
         if mode not in ("active", "shadow"):
             raise ValueError('mode must be "active" or "shadow"')
-        self.state["mode"] = mode
-        self._persist()
+
+        def update(state):
+            state["mode"] = mode
+            return None, []
+
+        self._update_state(update)
 
     def decide(self, text, provider=None, available_tiers=None):
         """输入本轮用户文本，返回路由决策 dict（含目标模型）。"""
-        state = self.state
         cls = classify(text)
         f = features_of(cls, text)
         tiers = list(available_tiers) if available_tiers else ["fast", "mid", "strong"]
 
-        recs = {
-            "rule": recommend_rule(cls),
-            "ucb": recommend_ucb(cls, state["ucb"], tiers),
-            "lin": recommend_lin(cls, f, state["lin"], tiers),
-            "knn": recommend_knn(cls, f, state["knn"], tiers),
-        }
+        def update(state):
+            recs = {
+                "rule": recommend_rule(cls),
+                "ucb": recommend_ucb(cls, state["ucb"], tiers),
+                "lin": recommend_lin(cls, f, state["lin"], tiers),
+                "knn": recommend_knn(cls, f, state["knn"], tiers),
+            }
 
-        state["exp3"]["linGraduated"] = state["lin"]["total"] >= LIN_GRADUATION
-        state["exp3"]["knnGraduated"] = len(state["knn"]["pool"]) >= KNN_GRADUATION
-        meta = meta_pick(recs, state["exp3"], self._rng)
-        chosen_rec = meta["byName"].get(meta["chosen"]) or recs["rule"]
-        # k-NN 冷启动可能给出 None 档位：回退规则表
-        tier = chosen_rec["tier"] or recs["rule"]["tier"]
-        explored = False
-        # 档位级 ε 探索（v0.2）：EXP3 按实现奖励评判专家，会惩罚付探索成本的 UCB；
-        # 贪婪专家主导后没人再探索非首选档，正确档位的数据永远采不到。
-        # 以 ε 概率随机路由一个可用档位，保证全臂数据持续流入（reward 记在 used 档）。
-        if self.exploration > 0 and len(tiers) > 1 and random.random() < self.exploration:
-            tier = tiers[random.randrange(len(tiers))]
-            explored = True
-        resolved = resolve_tier(tier, provider, self.model_tiers,
-                                {"crossProvider": self.cross_provider})
+            state["exp3"]["linGraduated"] = state["lin"]["total"] >= LIN_GRADUATION
+            state["exp3"]["knnGraduated"] = len(state["knn"]["pool"]) >= KNN_GRADUATION
+            meta = meta_pick(recs, state["exp3"], self._rng)
+            chosen_rec = meta["byName"].get(meta["chosen"]) or recs["rule"]
+            tier = chosen_rec["tier"] or recs["rule"]["tier"]
+            explored = False
+            if self.exploration > 0 and len(tiers) > 1 and random.random() < self.exploration:
+                tier = tiers[random.randrange(len(tiers))]
+                explored = True
+            resolved = resolve_tier(tier, provider, self.model_tiers,
+                                    {"crossProvider": self.cross_provider})
 
-        state["seq"] += 1
-        decision = {
-            "id": state["seq"],
-            "ts": int(time.time() * 1000),
-            "type": cls["type"],
-            "complexity": cls["complexity"],
-            "len": len(text or ""),
-            "mode": state["mode"],
-            "chosen": meta["chosen"],
-            "pChosen": meta["ps"].get(meta["chosen"], 0),
-            "pool": meta["pool"],
-            "tier": tier,
-            "used": resolved["used"],
-            "provider": resolved["provider"],
-            "model": resolved["target"],
-            "note": resolved["note"] + (" [explore]" if explored else ""),
-            "reason": (chosen_rec or {}).get("reason", ""),
-            "settled": False,
-        }
-        state["decisions"].append(decision)
-        if len(state["decisions"]) > DECISION_WINDOW:
-            state["decisions"].pop(0)
-        self._persist()
-        self.store.append_jsonl("decisions.jsonl", decision)
-        return decision
+            state["seq"] += 1
+            decision = {
+                "id": state["seq"],
+                "ts": int(time.time() * 1000),
+                "type": cls["type"],
+                "complexity": cls["complexity"],
+                "len": len(text or ""),
+                "mode": state["mode"],
+                "chosen": meta["chosen"],
+                "pChosen": meta["ps"].get(meta["chosen"], 0),
+                "pool": meta["pool"],
+                "tier": tier,
+                "used": resolved["used"],
+                "provider": resolved["provider"],
+                "model": resolved["target"],
+                "note": resolved["note"] + (" [explore]" if explored else ""),
+                "reason": (chosen_rec or {}).get("reason", ""),
+                "settled": False,
+                "train": state["mode"] == "active" and bool(resolved["target"]),
+            }
+            state["decisions"].append(decision)
+            if len(state["decisions"]) > DECISION_WINDOW:
+                state["decisions"].pop(0)
+            return decision, [("decisions.jsonl", decision)]
+
+        return self._update_state(update)
 
     def settle(self, decision_id, success=True, dt_ms=None, cost_yuan=0.0,
                tool_errors=0, retries=0):
-        """结果回传：计算奖励并喂飞轮。返回 {"reward", "breakdown", "tier"} 或 None。"""
-        state = self.state
-        d = next((x for x in state["decisions"] if x["id"] == decision_id and not x["settled"]), None)
-        if not d:
-            return None
-        d["settled"] = True
+        """结算奖励；train=false 时持久化观测但不更新飞轮。"""
+        def update(state):
+            d = next((x for x in state["decisions"]
+                      if x["id"] == decision_id and not x["settled"]), None)
+            if not d:
+                return None, []
+            d["settled"] = True
+            tag = "clean-close" if success is not False else "failed"
+            reward, breakdown = reward_of(
+                {"toolErrors": tool_errors, "retries": retries, "costYuan": cost_yuan},
+                tag, dt_ms)
+            trained = bool(d.get("train", False))
+            if trained:
+                rec = {
+                    "clsType": d["type"],
+                    "ucbTier": d["used"],
+                    "linTier": d["used"],
+                    "f": rebuild_features(d),
+                    "reward": reward,
+                    "chosen": d["chosen"],
+                    "pChosen": d["pChosen"],
+                    "pool": d["pool"],
+                }
+                apply_reward(state, rec)
+                d["linLr"] = rec["linLr"]
+            d["reward"] = reward
+            d["trained"] = trained
+            log = {
+                "decisionId": d["id"], "ts": int(time.time() * 1000),
+                "reward": reward, "breakdown": breakdown, "mode": d["mode"],
+                "trained": trained,
+            }
+            return {
+                "reward": reward, "breakdown": breakdown,
+                "tier": d["used"], "trained": trained,
+            }, [("rewards.jsonl", log)]
 
-        tag = "clean-close" if success is not False else "failed"
-        reward, breakdown = reward_of(
-            {"toolErrors": tool_errors, "retries": retries, "costYuan": cost_yuan},
-            tag, dt_ms)
+        return self._update_state(update)
 
-        rec = {
-            "clsType": d["type"],
-            "ucbTier": d["used"],
-            "linTier": d["used"],
-            "f": rebuild_features(d),
-            "reward": reward,
-            "chosen": d["chosen"],
-            "pChosen": d["pChosen"],
-            "pool": d["pool"],
-        }
-        apply_reward(state, rec)
-        d["reward"] = reward
-        d["linLr"] = rec["linLr"]
-        self._persist()
-        self.store.append_jsonl("rewards.jsonl", {
-            "decisionId": d["id"], "ts": int(time.time() * 1000),
-            "reward": reward, "breakdown": breakdown,
-        })
-        return {"reward": reward, "breakdown": breakdown, "tier": d["used"]}
+    def mark_no_train(self, decision_id):
+        """Prevent an unsettled decision from training when its rewrite was not applied."""
+        def update(state):
+            d = next((x for x in state["decisions"]
+                      if x["id"] == decision_id and not x["settled"]), None)
+            if not d:
+                return False, []
+            d["train"] = False
+            return True, []
+
+        return self._update_state(update)
 
     def correct(self, decision_id, new_reward):
         """人类反馈修正（👍/👎）。"""
-        state = self.state
-        d = next((x for x in state["decisions"] if x["id"] == decision_id and x["settled"]), None)
-        if not d:
-            return None
-        rec = {
-            "clsType": d["type"],
-            "ucbTier": d["used"],
-            "linTier": d["used"],
-            "f": rebuild_features(d),
-            "reward": d.get("reward", 0),
-            "chosen": d["chosen"],
-            "pChosen": d["pChosen"],
-            "pool": d["pool"],
-            "linLr": d.get("linLr"),
-        }
-        result = correct_reward(state, rec, new_reward)
-        d["reward"] = new_reward
-        self._persist()
-        return result
+        def update(state):
+            d = next((x for x in state["decisions"]
+                      if x["id"] == decision_id and x["settled"]), None)
+            if not d or not d.get("trained", d.get("train", d.get("mode") == "active")):
+                return None, []
+            rec = {
+                "clsType": d["type"],
+                "ucbTier": d["used"],
+                "linTier": d["used"],
+                "f": rebuild_features(d),
+                "reward": d.get("reward", 0),
+                "chosen": d["chosen"],
+                "pChosen": d["pChosen"],
+                "pool": d["pool"],
+                "linLr": d.get("linLr"),
+            }
+            result = correct_reward(state, rec, new_reward)
+            d["reward"] = new_reward
+            return result, []
 
-    def _persist(self):
-        self.store.save_state(self.state)
+        return self._update_state(update)
+
+    def _update_state(self, update):
+        self.state, result = self.store.update_state(update, initial_state=self.state)
+        return result
