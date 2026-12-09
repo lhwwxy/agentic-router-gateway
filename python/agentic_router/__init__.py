@@ -1,4 +1,4 @@
-"""agentic-router: 学习型智能路由核心 + LiteLLM 网关适配。
+"""agentic-router-gateway: 学习型智能路由核心 + LiteLLM 网关适配。
 
 四专家（规则 / UCB / LinUCB / k-NN）+ EXP3 元选择器 + 质量奖励飞轮。
 与 js/（参考实现）和 go/（Higress 移植）行为对拍，规范见 spec/ROUTING_SPEC.md。

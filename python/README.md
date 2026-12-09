@@ -1,13 +1,16 @@
-# agentic-router（Python / LiteLLM 适配）
+# agentic-router-gateway（Python / LiteLLM 适配）
 
 LiteLLM 的学习型路由 hook + 纯核心库。行为规范见 [spec/ROUTING_SPEC.md](../spec/ROUTING_SPEC.md)。
 
 ## 安装
 
 ```bash
+pip install "agentic-router-gateway[litellm]"
+# 或从源码进行本地开发安装
 pip install -e ".[litellm]"   # 本地开发安装
-# 或直接把 agentic_router/ 目录拷进你的项目
 ```
+
+PyPI 分发名是 `agentic-router-gateway`，Python 导入包名仍为 `agentic_router`。
 
 ## SDK 用法
 

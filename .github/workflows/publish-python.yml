@@ -1,4 +1,4 @@
-name: Publish Python package
+name: Publish agentic-router-gateway to PyPI
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   publish:
-    name: Build and publish to PyPI
+    name: Build and publish agentic-router-gateway
     runs-on: ubuntu-latest
     environment:
       name: pypi
